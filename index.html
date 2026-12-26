@@ -104,6 +104,14 @@ label.file input{position:absolute;inset:0;opacity:0;cursor:pointer}
   .iconbtn{width:44px;height:44px;min-width:44px;min-height:44px}
   main{padding-left:10px;padding-right:10px}
 }
+@media (max-width:680px){
+  main{padding-bottom:calc(110px + env(safe-area-inset-bottom, 0px))}
+  .card{min-height:128px;padding:10px 12px;gap:6px}
+  .opts{gap:6px;margin-top:8px}
+  .opt{min-height:44px;padding:8px 12px}
+  .feedback{min-height:22px;margin-top:4px}
+  .stage .row{margin-top:6px}
+}
 </style>
 </head>
 <body>
@@ -1115,6 +1123,18 @@ function answerQuiz(id){
   saveProgress();
   renderStats();
   renderQuiz();
+  revealQuizActions();
+}
+function revealQuizActions(){
+  if(!window.matchMedia || !window.matchMedia('(max-width:680px)').matches) return;
+  var btn = document.querySelector('#stage [data-act="next"]');
+  if(!btn) return;
+  var rect = btn.getBoundingClientRect();
+  var safeBottom = window.innerHeight - 110;
+  if(!Number.isFinite(rect.bottom) || !Number.isFinite(safeBottom)) return;
+  if(rect.bottom > safeBottom){
+    window.scrollBy(0, rect.bottom - safeBottom + 6);
+  }
 }
 
 var ROMA = null;
