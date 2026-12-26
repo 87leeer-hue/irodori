@@ -105,12 +105,22 @@ label.file input{position:absolute;inset:0;opacity:0;cursor:pointer}
   main{padding-left:10px;padding-right:10px}
 }
 @media (max-width:680px){
-  main{padding-bottom:calc(110px + env(safe-area-inset-bottom, 0px))}
-  .card{min-height:128px;padding:10px 12px;gap:6px}
-  .opts{gap:6px;margin-top:8px}
-  .opt{min-height:44px;padding:8px 12px}
+  header{padding-top:calc(5px + var(--sat));padding-bottom:5px}
+  main{padding-top:4px;padding-bottom:calc(110px + env(safe-area-inset-bottom, 0px))}
+  .bar{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;gap:5px;margin:3px 0}
+  .bar::-webkit-scrollbar{display:none}
+  .bar > *{flex:0 0 auto}
+  .bar .chip,.bar .btn{padding:5px 10px;min-height:34px;font-size:13px;white-space:nowrap}
+  .stats{margin:2px 2px;font-size:12px;gap:2px 10px}
+  .stage{margin-top:4px}
+  .card{min-height:0;padding:12px;gap:6px}
+  .card .zh{font-size:20px}
+  .card .row{margin-top:0}
+  .opts{gap:6px;margin-top:6px}
+  .opt{min-height:44px;padding:8px 12px;font-size:17px}
   .feedback{min-height:22px;margin-top:4px}
-  .stage .row{margin-top:6px}
+  .stage > .row{margin-top:6px}
+  .stage > p.meta{margin:6px 0 0}
 }
 </style>
 </head>
@@ -1123,18 +1133,6 @@ function answerQuiz(id){
   saveProgress();
   renderStats();
   renderQuiz();
-  revealQuizActions();
-}
-function revealQuizActions(){
-  if(!window.matchMedia || !window.matchMedia('(max-width:680px)').matches) return;
-  var btn = document.querySelector('#stage [data-act="next"]');
-  if(!btn) return;
-  var rect = btn.getBoundingClientRect();
-  var safeBottom = window.innerHeight - 110;
-  if(!Number.isFinite(rect.bottom) || !Number.isFinite(safeBottom)) return;
-  if(rect.bottom > safeBottom){
-    window.scrollBy(0, rect.bottom - safeBottom + 6);
-  }
 }
 
 var ROMA = null;
