@@ -444,8 +444,11 @@ function armSegmentStop(token, end){
 }
 function playSegment(src, opts){
   var auto = !!(opts && opts.auto);
+  var forceReplay = !!(opts && opts.forceReplay);
   if(!src) return;
-  if(playState.kind==='seg' && playState.id===src.id){ stopAllAudio(); return; }
+  // 「再听一次」每次都重播，不当成停止开关。其他朗读按钮仍可在播放中点成停止。
+  if(!forceReplay && playState.kind==='seg' && playState.id===src.id){ stopAllAudio(); return; }
+  var sameSrc = player.getAttribute('src') === src.url;
   stopAllAudio();
   var token = playToken;
   playState = {kind:'seg', id:src.id, end:src.end};
@@ -454,65 +457,152 @@ function playSegment(src, opts){
   if(!Number.isFinite(targetStart) || targetStart < 0) targetStart = 0;
   if(Number.isFinite(src.start) && targetStart > src.start) targetStart = src.start;
 
-  player.muted = true;
-  if(player.getAttribute('src') !== src.url){
-    player.src = src.url;
-  }
-  // iOS Safari：必须在点击/按键的同步调用栈里先静音 play()，后面 seek 完成后再出声才不会被拦。
-  var p0 = player.play();
-  if(p0 && p0.catch) p0.catch(function(err){
-    if(token!==playToken) return;
-    if(err && err.name==='NotAllowedError') return;
-    if(player.error || (err && err.name==='NotSupportedError')){
-      failAudio(token);
-    }
-  });
-
-  var audibleStarted = false;
   var armed = false;
-  function armWhenPlaying(){
+  function armWhenReady(){
     if(token!==playToken || armed) return;
+    // 定位还没完成时不要按旧位置计算剩余时间，否则可能刚开播就被停掉
+    if(player.seeking){
+      function onSeekedArm(){
+        player.removeEventListener('seeked', onSeekedArm);
+        if(token!==playToken) return;
+        armWhenReady();
+      }
+      trackAudioListener('seeked', onSeekedArm);
+      return;
+    }
     armed = true;
     armSegmentStop(token, src.end);
   }
-  function startAudible(){
-    if(token!==playToken || audibleStarted) return;
-    audibleStarted = true;
-    if(seekFallbackTimer){ clearTimeout(seekFallbackTimer); seekFallbackTimer=null; }
-    player.muted = false;
-    var p = player.play();
-    if(p && p.catch) p.catch(function(err){
+  function watchPlaying(){
+    if(token!==playToken || armed) return;
+    if(!player.paused && !player.seeking && player.readyState >= 3){
+      armWhenReady();
+      return;
+    }
+    function onplaying(){
+      player.removeEventListener('playing', onplaying);
       if(token!==playToken) return;
+      armWhenReady();
+    }
+    trackAudioListener('playing', onplaying);
+  }
+  function onPlayRejected(err, silentBlock){
+    if(token!==playToken) return;
+    if(err && err.name==='AbortError') return;
+    if(err && err.name==='NotAllowedError'){
       stopAllAudio();
-      // 自动播放被浏览器拦住（页面刚打开、还没有点击或按键）：不提示，按空格或 R 即可播放
-      if(err && err.name==='NotAllowedError') return;
+      return;
+    }
+    if(player.error || (err && err.name==='NotSupportedError')){
+      failAudio(token);
+      return;
+    }
+    if(!silentBlock && err){
+      stopAllAudio();
       toast(audioFailMsg());
-    });
-    if(!player.paused && player.readyState >= 3){
-      armWhenPlaying();
-    }else{
-      function onplaying(){
-        player.removeEventListener('playing', onplaying);
-        if(token!==playToken) return;
-        armWhenPlaying();
-      }
-      trackAudioListener('playing', onplaying);
     }
   }
-  function doSeek(){
+
+  // 同一音频已经有元数据：在点击的同步调用栈里定位并直接有声播放。
+  if(sameSrc && player.readyState >= 1){
+    player.muted = false;
+    try{ player.currentTime = targetStart; }catch(e){}
+    var pFast = player.play();
+    if(pFast && pFast.catch) pFast.catch(function(err){ onPlayRejected(err, true); });
+    watchPlaying();
+    return;
+  }
+
+  if(player.getAttribute('src') !== src.url){
+    player.src = src.url;
+  }
+
+  // 自动播放遇到还没准备好的新音频：直接尝试播放。被拦住就清掉状态，按钮回到「再听一次」。
+  if(auto){
+    player.muted = true;
+    var pAuto = player.play();
+    if(pAuto && pAuto.catch) pAuto.catch(function(err){ onPlayRejected(err, true); });
+    function finishAuto(){
+      if(token!==playToken) return;
+      if(seekFallbackTimer){ clearTimeout(seekFallbackTimer); seekFallbackTimer=null; }
+      player.muted = false;
+      if(player.paused){
+        var p2 = player.play();
+        if(p2 && p2.catch) p2.catch(function(err){ onPlayRejected(err, true); });
+      }
+      watchPlaying();
+    }
+    function seekAuto(){
+      if(token!==playToken) return;
+      if(Math.abs(player.currentTime - targetStart) < 0.02 && !player.seeking){
+        finishAuto();
+        return;
+      }
+      var done = false;
+      function onSeeked(){
+        if(done) return;
+        done = true;
+        if(token!==playToken) return;
+        finishAuto();
+      }
+      trackAudioListener('seeked', onSeeked);
+      try{ player.currentTime = targetStart; }catch(e){}
+      seekFallbackTimer = setTimeout(function(){
+        seekFallbackTimer = null;
+        if(done) return;
+        done = true;
+        if(token!==playToken) return;
+        finishAuto();
+      }, 600);
+    }
+    if(player.readyState >= 1){
+      seekAuto();
+    }else{
+      function onmetaA(){
+        player.removeEventListener('loadedmetadata', onmetaA);
+        player.removeEventListener('error', onerrA);
+        if(token!==playToken) return;
+        seekAuto();
+      }
+      function onerrA(){
+        player.removeEventListener('loadedmetadata', onmetaA);
+        player.removeEventListener('error', onerrA);
+        failAudio(token);
+      }
+      trackAudioListener('loadedmetadata', onmetaA);
+      trackAudioListener('error', onerrA);
+    }
+    return;
+  }
+
+  // 手动点击、但音频还没准备好：先在点击栈里静音 play() 解锁，定位完成后再出声。
+  player.muted = true;
+  var p0 = player.play();
+  if(p0 && p0.catch) p0.catch(function(err){ onPlayRejected(err, true); });
+
+  function finishManual(){
+    if(token!==playToken) return;
+    if(seekFallbackTimer){ clearTimeout(seekFallbackTimer); seekFallbackTimer=null; }
+    player.muted = false;
+    if(player.paused){
+      var p = player.play();
+      if(p && p.catch) p.catch(function(err){ onPlayRejected(err, false); });
+    }
+    watchPlaying();
+  }
+  function seekManual(){
     if(token!==playToken) return;
     player.muted = true;
     if(Math.abs(player.currentTime - targetStart) < 0.02 && !player.seeking){
-      startAudible();
+      finishManual();
       return;
     }
     var seekDone = false;
     function onSeeked(){
       if(seekDone) return;
       seekDone = true;
-      if(seekFallbackTimer){ clearTimeout(seekFallbackTimer); seekFallbackTimer=null; }
       if(token!==playToken) return;
-      startAudible();
+      finishManual();
     }
     trackAudioListener('seeked', onSeeked);
     try{ player.currentTime = targetStart; }catch(e){}
@@ -521,17 +611,17 @@ function playSegment(src, opts){
       if(seekDone) return;
       seekDone = true;
       if(token!==playToken) return;
-      startAudible();
-    }, 1500);
+      finishManual();
+    }, 600);
   }
   if(player.readyState >= 1){
-    doSeek();
+    seekManual();
   }else{
     function onmeta(){
       player.removeEventListener('loadedmetadata', onmeta);
       player.removeEventListener('error', onerr);
       if(token!==playToken) return;
-      doSeek();
+      seekManual();
     }
     function onerr(){
       player.removeEventListener('loadedmetadata', onmeta);
@@ -764,7 +854,8 @@ function bindStageActions(root){
         if(b.disabled) return;
         var target = it;
         if(settings.mode==='quiz' && quiz && quiz.it) target = quiz.it;
-        playSegment(audioSource(target));
+        var replayOpts = b.getAttribute('data-label')==='再听一次' ? {forceReplay:true} : undefined;
+        playSegment(audioSource(target), replayOpts);
       }
       else if(act==='lesson-audio') playLesson(audioUrl(b.getAttribute('data-lv'), Number(b.getAttribute('data-lesson')), Number(b.getAttribute('data-a'))));
       else if(act==='flip'){ flipped = !flipped; renderStage(); }
