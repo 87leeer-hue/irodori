@@ -1,0 +1,122 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure official illustrations and MP3s
+        run: python3 ci/fetch_assets.py
+
+      - name: Check bundled page is offline v1.1
+        run: |
+          HTML=Irodori/Resources/irodori.html
+          grep -q "v1.1" "$HTML"
+          grep -q "停止官方音频" "$HTML"
+          if grep -q "speechSynthesis" "$HTML"; then
+            echo "irodori.html still contains speechSynthesis"
+            exit 1
+          fi
+          if grep -q "irodori.jpf.go.jp" "$HTML"; then
+            echo "irodori.html still links to irodori.jpf.go.jp"
+            exit 1
+          fi
+          echo "irodori.html is offline v1.1"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Verify bundled web resources
+        run: |
+          PBX=Irodori.xcodeproj/project.pbxproj
+          if ! grep -q "irodori.html in Resources" "$PBX"; then
+            echo "irodori.html is missing from Copy Bundle Resources"
+            grep "irodori.html" "$PBX" || true
+            exit 1
+          fi
+          for folder in illust audio; do
+            if ! grep -q "$folder in Resources" "$PBX"; then
+              echo "$folder folder is missing from Copy Bundle Resources"
+              grep "$folder" "$PBX" || true
+              exit 1
+            fi
+          done
+          echo "irodori.html, illust and audio are listed in Copy Bundle Resources"
+
+      - name: Build unsigned Release for iPhone
+        run: |
+          xcodebuild \
+            -project Irodori.xcodeproj \
+            -scheme Irodori \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name 'Irodori.app' | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Irodori.app not found"
+            find build/Build/Products -name '*.app'
+            exit 1
+          fi
+          rm -rf Payload Irodori.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/Irodori.app
+          HTML_PATH="Payload/Irodori.app/irodori.html"
+          if [ ! -f "$HTML_PATH" ]; then
+            echo "Payload/Irodori.app/irodori.html is missing"
+            ls -la Payload/Irodori.app || true
+            exit 1
+          fi
+          if ! grep -q "v1.1" "$HTML_PATH" || grep -q "speechSynthesis" "$HTML_PATH" || grep -q "irodori.jpf.go.jp" "$HTML_PATH"; then
+            echo "Payload irodori.html is not the offline v1.1 page"
+            exit 1
+          fi
+          PNG_COUNT="$(find Payload/Irodori.app/illust -name '*.png' | wc -l | tr -d '[:space:]')"
+          MP3_COUNT="$(find Payload/Irodori.app/audio -name '*.mp3' | wc -l | tr -d '[:space:]')"
+          echo "bundled illust png: $PNG_COUNT, audio mp3: $MP3_COUNT"
+          if [ "$PNG_COUNT" -ne 707 ]; then
+            echo "expected 707 illustrations"
+            exit 1
+          fi
+          if [ "$MP3_COUNT" -ne 223 ]; then
+            echo "expected 223 official MP3s"
+            exit 1
+          fi
+          python3 ci/check_ipa_assets.py
+          if grep -R -n -E "AVSpeechSynthesizer" Irodori --include='*.swift'; then
+            echo "AVSpeechSynthesizer must not be used"
+            exit 1
+          fi
+          zip -r Irodori.ipa Payload
+          if ! unzip -l Irodori.ipa | grep -q "Payload/Irodori.app/irodori.html"; then
+            echo "Irodori.ipa is missing Payload/Irodori.app/irodori.html"
+            exit 1
+          fi
+          ls -lh Irodori.ipa
+          shasum -a 256 Irodori.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Irodori.ipa
+          path: Irodori.ipa
+          if-no-files-found: error
