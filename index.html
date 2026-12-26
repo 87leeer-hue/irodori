@@ -313,12 +313,53 @@ function audioSource(it){
     lesson=it.n; act=it.a;
   }else return null;
   if(!Number.isFinite(Number(lesson)) || !Number.isFinite(Number(act))) return null;
-  return {url: audioUrl(it.l, Number(lesson), Number(act)), start:start, end:end, id:it.i};
+  var targetStart = Object.prototype.hasOwnProperty.call(PAD_START, it.i) ? PAD_START[it.i] : start;
+  if(!Number.isFinite(targetStart) || targetStart < 0 || targetStart > start) targetStart = start;
+  return {url: audioUrl(it.l, Number(lesson), Number(act)), start:start, end:end, targetStart:targetStart, id:it.i};
 }
 var OFFLINE_PACK = String(IMG_BASE.S||'').indexOf('./')===0;
 function audioFailMsg(){
   return OFFLINE_PACK ? '音频文件加载失败，请确认压缩包已完整解压且 assets 文件夹未移动' : '官方音频没能播放，音频加载失败';
 }
+// 音频定位优化：每条切片往前多留约 80ms，但不早于 0，也不早于同一音频里前一条切片结束 + 30ms。
+// 同一段 [start, end] 被词汇和汉字共用时，不算作彼此的前一条。
+var PAD_START = {};
+(function buildPadStarts(){
+  var groups = {};
+  var items = (DATA && DATA.items) || [];
+  for(var i=0;i<items.length;i++){
+    var it = items[i];
+    if(!it || !it.sg || it.sg.length<2) continue;
+    var start=Number(it.sg[0]), end=Number(it.sg[1]);
+    if(!Number.isFinite(start) || !Number.isFinite(end) || !(end>start) || start<0) continue;
+    var lesson, act;
+    if(it.c==='k'){ lesson=it.an; act=it.aa; }
+    else if(it.c==='v' || it.c==='e'){ lesson=it.n; act=it.a; }
+    else continue;
+    if(!Number.isFinite(Number(lesson)) || !Number.isFinite(Number(act))) continue;
+    var url = audioUrl(it.l, Number(lesson), Number(act));
+    (groups[url] || (groups[url]=[])).push({id:it.i, start:start, end:end});
+  }
+  Object.keys(groups).forEach(function(url){
+    var arr = groups[url];
+    for(var i=0;i<arr.length;i++){
+      var cur = arr[i];
+      var prevEnd = null;
+      for(var j=0;j<arr.length;j++){
+        var o = arr[j];
+        if(o.start < cur.start - 1e-6){
+          if(prevEnd===null || o.end > prevEnd) prevEnd = o.end;
+        }
+      }
+      var minBound = prevEnd===null ? 0 : prevEnd + 0.03;
+      if(minBound < 0) minBound = 0;
+      var target = Math.min(cur.start, Math.max(minBound, cur.start - 0.08));
+      if(!Number.isFinite(target) || target < 0) target = 0;
+      if(target > cur.start) target = cur.start;
+      PAD_START[cur.id] = target;
+    }
+  });
+})();
 var player = new Audio();
 player.preload = 'auto';
 var playToken = 0;
@@ -348,11 +389,24 @@ function refreshAudioUi(){
     else { ind.hidden=true; ind.textContent=''; }
   }
 }
+var audioListenerCleanups = [];
+var seekFallbackTimer = null;
+function trackAudioListener(type, fn){
+  player.addEventListener(type, fn);
+  audioListenerCleanups.push([type, fn]);
+}
+function clearAudioListeners(){
+  for(var i=0;i<audioListenerCleanups.length;i++){
+    player.removeEventListener(audioListenerCleanups[i][0], audioListenerCleanups[i][1]);
+  }
+  audioListenerCleanups = [];
+  if(seekFallbackTimer){ clearTimeout(seekFallbackTimer); seekFallbackTimer=null; }
+}
 function stopAllAudio(){
   playToken += 1;
   clearSegTimer();
+  clearAudioListeners();
   try{ player.pause(); }catch(e){}
-  try{ if(Number.isFinite(player.currentTime)) player.currentTime = 0; }catch(e){}
   player.muted = false;
   playState = {kind:null, id:null, end:null};
   refreshAudioUi();
@@ -375,12 +429,35 @@ function playSegment(src, opts){
   var token = playToken;
   playState = {kind:'seg', id:src.id, end:src.end};
   refreshAudioUi();
+  var targetStart = (typeof src.targetStart==='number' && Number.isFinite(src.targetStart)) ? src.targetStart : src.start;
+  if(!Number.isFinite(targetStart) || targetStart < 0) targetStart = 0;
+  if(Number.isFinite(src.start) && targetStart > src.start) targetStart = src.start;
+
+  player.muted = true;
   if(player.getAttribute('src') !== src.url){
     player.src = src.url;
   }
-  function begin(){
+  // iOS Safari：必须在点击/按键的同步调用栈里先静音 play()，后面 seek 完成后再出声才不会被拦。
+  var p0 = player.play();
+  if(p0 && p0.catch) p0.catch(function(err){
     if(token!==playToken) return;
-    try{ player.currentTime = src.start; }catch(e){}
+    if(err && err.name==='NotAllowedError') return;
+    if(player.error || (err && err.name==='NotSupportedError')){
+      failAudio(token);
+    }
+  });
+
+  var audibleStarted = false;
+  var armed = false;
+  function armWhenPlaying(){
+    if(token!==playToken || armed) return;
+    armed = true;
+    armSegmentStop(token, src.end);
+  }
+  function startAudible(){
+    if(token!==playToken || audibleStarted) return;
+    audibleStarted = true;
+    if(seekFallbackTimer){ clearTimeout(seekFallbackTimer); seekFallbackTimer=null; }
     player.muted = false;
     var p = player.play();
     if(p && p.catch) p.catch(function(err){
@@ -390,32 +467,58 @@ function playSegment(src, opts){
       if(err && err.name==='NotAllowedError') return;
       toast(audioFailMsg());
     });
-    armSegmentStop(token, src.end);
+    if(!player.paused && player.readyState >= 3){
+      armWhenPlaying();
+    }else{
+      function onplaying(){
+        player.removeEventListener('playing', onplaying);
+        if(token!==playToken) return;
+        armWhenPlaying();
+      }
+      trackAudioListener('playing', onplaying);
+    }
+  }
+  function doSeek(){
+    if(token!==playToken) return;
+    player.muted = true;
+    if(Math.abs(player.currentTime - targetStart) < 0.02 && !player.seeking){
+      startAudible();
+      return;
+    }
+    var seekDone = false;
+    function onSeeked(){
+      if(seekDone) return;
+      seekDone = true;
+      if(seekFallbackTimer){ clearTimeout(seekFallbackTimer); seekFallbackTimer=null; }
+      if(token!==playToken) return;
+      startAudible();
+    }
+    trackAudioListener('seeked', onSeeked);
+    try{ player.currentTime = targetStart; }catch(e){}
+    seekFallbackTimer = setTimeout(function(){
+      seekFallbackTimer = null;
+      if(seekDone) return;
+      seekDone = true;
+      if(token!==playToken) return;
+      startAudible();
+    }, 1500);
   }
   if(player.readyState >= 1){
-    begin();
+    doSeek();
   }else{
-    player.muted = true;
-    var p0 = player.play();
-    if(p0 && p0.catch) p0.catch(function(err){
-      if(token!==playToken) return;
-      if(err && err.name==='NotAllowedError') return;
-      if(player.error || (err && (err.name==='NotSupportedError' || err.name==='AbortError'))){
-        failAudio(token);
-      }
-    });
     function onmeta(){
       player.removeEventListener('loadedmetadata', onmeta);
       player.removeEventListener('error', onerr);
-      begin();
+      if(token!==playToken) return;
+      doSeek();
     }
     function onerr(){
       player.removeEventListener('loadedmetadata', onmeta);
       player.removeEventListener('error', onerr);
       failAudio(token);
     }
-    player.addEventListener('loadedmetadata', onmeta);
-    player.addEventListener('error', onerr);
+    trackAudioListener('loadedmetadata', onmeta);
+    trackAudioListener('error', onerr);
   }
 }
 function playLesson(url){
@@ -432,6 +535,7 @@ function playLesson(url){
 }
 player.addEventListener('timeupdate', function(){
   if(playState.kind!=='seg' || !Number.isFinite(playState.end)) return;
+  if(player.muted || player.seeking) return;
   if(Number.isFinite(player.currentTime) && player.currentTime >= playState.end) stopAllAudio();
 });
 player.addEventListener('ended', function(){
